@@ -2,15 +2,16 @@
 import os
 import json
 
-from pytest import raises
+from pytest import mark, raises
 from tempfile import NamedTemporaryFile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from insights.core.exceptions import SkipComponent
 from insights.client.config import InsightsConfig
 from insights.parsers.installed_rpms import InstalledRpms
 from insights.parsers.os_release import OsRelease
 from insights.parsers.redhat_release import RedhatRelease
+from insights.specs.datasources.compliance import ComplianceClient
 from insights.specs.datasources.compliance.compliance_ds import (
     os_version,
     package_check,
@@ -81,6 +82,142 @@ def test_os_version():
     broker = {OsRelease: os_ng, RedhatRelease: rh_ng}
     with raises(SkipComponent):
         os_version(broker)
+
+
+@mark.parametrize('version,expected', [('45', ['45', '0']), ('42.1', ['42', '1'])])
+def test_fedora_os_version(version, expected):
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID={}\n'.format(version)))
+    assert os_version({OsRelease: release}) == expected
+
+
+@mark.parametrize('version', ['rawhide', '100', '045', '45.100', '45.1.2', '45.', '.1'])
+def test_invalid_fedora_version_is_rejected(version):
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID={}\n'.format(version)))
+    with raises(SkipComponent):
+        os_version({OsRelease: release})
+    with raises(SystemExit):
+        os_version({OsRelease: release, compliance_enabled: True})
+
+
+def test_fedora_coreos_is_not_treated_as_fedora_linux():
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=45\nVARIANT_ID=coreos\n'))
+    with raises(SkipComponent):
+        os_version({OsRelease: release})
+    with raises(SystemExit):
+        os_version({OsRelease: release, compliance_enabled: True})
+
+
+@patch("insights.specs.datasources.compliance.compliance_ds.ComplianceClient")
+def test_compliance_passes_fedora_identity_to_scanner(client):
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=45\n'))
+    config = Mock()
+    client.return_value.get_system_policies.return_value = []
+    broker = {os_version: ['45', '0'], package_check: '0.1.82', OsRelease: release, 'client_config': config}
+
+    with raises(SystemExit):
+        compliance(broker)
+
+    client.assert_called_once_with(os_version=['45', '0'], ssg_version='0.1.82', config=config, os_id='fedora')
+
+
+@patch("insights.specs.datasources.compliance.call")
+@patch("insights.specs.datasources.compliance.ComplianceClient.find_scap_policy", return_value=None)
+@patch("insights.specs.datasources.compliance.ComplianceClient.download_tailoring_file")
+@patch(
+    "insights.specs.datasources.compliance.ComplianceClient.get_system_policies",
+    return_value=[{'ref_id': 'fedora_profile', 'id': 'fedora_policy', 'os_name': 'Fedora', 'os_major_version': 45}],
+)
+def test_fedora_missing_profile_does_not_produce_a_report(policies, tailoring, find_policy, call, tmp_path):
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=45\n'))
+    config = InsightsConfig(base_url='localhost/app', systemid='', proxy=None, compliance=True)
+    broker = {os_version: ['45', '0'], package_check: '0.1.82', OsRelease: release, 'client_config': config}
+    tailoring_file = tmp_path / 'tailoring.xml'
+    tailoring_file.write_text('<Tailoring/>')
+    tailoring.return_value = str(tailoring_file)
+
+    with raises(SystemExit):
+        compliance(broker)
+
+    find_policy.assert_called_once_with('fedora_profile')
+    call.assert_not_called()
+    assert not tailoring_file.exists()
+
+
+@patch("insights.specs.datasources.compliance.InsightsConnection")
+def test_fedora_compliance_scans_assigned_policy(connection, tmp_path):
+    profile = 'xccdf_org.ssgproject.content_profile_standard'
+    datastream = tmp_path / 'ssg-fedora-ds.xml'
+    datastream.write_text('<Profile id="{}"/>'.format(profile))
+    (tmp_path / 'ssg-rhel45-ds.xml').write_text('<Profile id="{}"/>'.format(profile))
+    identity = '068040f1-08c8-43e4-949f-7d6470e9111c'
+    connection.return_value.base_url = 'https://localhost/app'
+    connection.return_value._fetch_system_by_machine_id.return_value = {'id': identity}
+    connection.return_value.session.get.side_effect = [
+        Mock(status_code=200, content=b'', json=Mock(return_value={'data': [
+            {'id': 'policy', 'ref_id': profile, 'os_name': 'Fedora', 'os_major_version': 45}
+        ]})),
+        Mock(status_code=204, content=b''),
+    ]
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=45\n'))
+    config = InsightsConfig(base_url='localhost/app', systemid='', proxy=None, compliance=True, obfuscation_list=[])
+    broker = {os_version: ['45', '0'], package_check: '0.1.82', OsRelease: release, 'client_config': config}
+
+    def write_result(client, profile_ref_id, policy_xml, output_path, tailoring_file_path=None):
+        assert profile_ref_id == profile
+        assert policy_xml == str(datastream)
+        assert tailoring_file_path is None
+        with open(output_path, 'w') as result:
+            result.write('<TestResult/>\n')
+
+    with patch('insights.specs.datasources.compliance.POLICY_FILE_LOCATION', str(tmp_path) + '/'), \
+            patch('insights.specs.datasources.compliance.SCAP_DATASTREAMS_PATH', str(tmp_path) + '/'), \
+            patch.object(ComplianceClient, 'run_scan', autospec=True, side_effect=write_result) as scan:
+        result = compliance(broker)
+
+    assert result[0].relative_path == 'oscap_results-{}.xml'.format(profile)
+    assert result[0].content == ['<TestResult/>']
+    scan.assert_called_once()
+    assert connection.return_value.session.get.call_count == 2
+
+
+@mark.parametrize('policy', [
+    {'ref_id': 'fedora_profile', 'id': 'policy'},
+    {'ref_id': 'fedora_profile', 'id': 'policy', 'os_name': 'RHEL', 'os_major_version': 45},
+    {'ref_id': 'fedora_profile', 'id': 'policy', 'os_name': 'Fedora', 'os_major_version': 42},
+])
+@patch("insights.specs.datasources.compliance.ComplianceClient.download_tailoring_file")
+@patch("insights.specs.datasources.compliance.ComplianceClient.run_scan")
+@patch("insights.specs.datasources.compliance.ComplianceClient.get_system_policies")
+def test_fedora_rejects_incompatible_or_unidentified_policy(policies, scan, tailoring, policy):
+    policies.return_value = [policy]
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=45\n'))
+    config = InsightsConfig(base_url='localhost/app', systemid='', proxy=None, compliance=True)
+    broker = {os_version: ['45', '0'], package_check: '0.1.82', OsRelease: release, 'client_config': config}
+
+    with raises(SystemExit):
+        compliance(broker)
+
+    tailoring.assert_not_called()
+    scan.assert_not_called()
+
+
+@patch("insights.specs.datasources.compliance.ComplianceClient.download_tailoring_file")
+@patch("insights.specs.datasources.compliance.ComplianceClient.run_scan")
+@patch("insights.specs.datasources.compliance.ComplianceClient.get_system_policies")
+def test_fedora_checks_all_policies_before_scanning(policies, scan, tailoring):
+    policies.return_value = [
+        {'ref_id': 'fedora_profile', 'id': 'fedora_policy', 'os_name': 'Fedora', 'os_major_version': 45},
+        {'ref_id': 'rhel_profile', 'id': 'rhel_policy', 'os_name': 'RHEL', 'os_major_version': 45},
+    ]
+    release = OsRelease(context_wrap('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=45\n'))
+    config = InsightsConfig(base_url='localhost/app', systemid='', proxy=None, compliance=True)
+    broker = {os_version: ['45', '0'], package_check: '0.1.82', OsRelease: release, 'client_config': config}
+
+    with raises(SystemExit):
+        compliance(broker)
+
+    tailoring.assert_not_called()
+    scan.assert_not_called()
 
 
 def test_package_check():

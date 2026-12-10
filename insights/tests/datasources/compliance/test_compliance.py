@@ -157,6 +157,48 @@ def test_profile_files(config):
     assert compliance_client.profile_files() == []
 
 
+@mark.parametrize('version', ['39', '42', '45'])
+@patch("insights.client.config.InsightsConfig", base_url='localhost.com/app')
+def test_fedora_uses_its_own_datastream(config, tmp_path, version):
+    fedora = tmp_path / 'ssg-fedora-ds.xml'
+    fedora.touch()
+    (tmp_path / 'ssg-rhel{}-ds.xml'.format(version)).touch()
+    client = ComplianceClient(os_version=[version, '0'], os_id='fedora', config=config)
+
+    with patch("insights.specs.datasources.compliance.POLICY_FILE_LOCATION", str(tmp_path) + '/'):
+        assert client.profile_files() == [str(fedora)]
+
+
+@patch("insights.client.config.InsightsConfig", base_url='localhost.com/app')
+def test_fedora_does_not_fall_back_to_rhel_content(config, tmp_path):
+    (tmp_path / 'ssg-rhel45-ds.xml').touch()
+    client = ComplianceClient(os_version=['45', '0'], os_id='fedora', config=config)
+
+    with patch("insights.specs.datasources.compliance.POLICY_FILE_LOCATION", str(tmp_path) + '/'):
+        with raises(SystemExit) as error:
+            client.find_scap_policy('xccdf_org.ssgproject.content_profile_standard')
+    assert error.value.code == constants.sig_kill_bad
+
+
+@patch("insights.client.config.InsightsConfig", base_url='localhost.com/app')
+def test_rhel_still_uses_rhel_content(config, tmp_path):
+    rhel = tmp_path / 'ssg-rhel9-ds.xml'
+    rhel.touch()
+    (tmp_path / 'ssg-fedora-ds.xml').touch()
+    client = ComplianceClient(os_version=['9', '4'], os_id='rhel', config=config)
+
+    with patch("insights.specs.datasources.compliance.POLICY_FILE_LOCATION", str(tmp_path) + '/'):
+        assert client.profile_files() == [str(rhel)]
+
+
+@patch("insights.client.config.InsightsConfig", base_url='localhost.com/app')
+def test_fedora_does_not_produce_a_scan_when_profile_is_missing(config):
+    client = ComplianceClient(os_version=['45', '0'], os_id='fedora', config=config)
+    with raises(SystemExit) as error:
+        client.run_scan('missing-profile', None, '/tmp/unused-result.xml')
+    assert error.value.code == constants.sig_kill_bad
+
+
 @patch("insights.specs.datasources.compliance.call", return_value=(0, PATH))
 @patch("insights.client.config.InsightsConfig", base_url='localhost.com/app')
 def test_find_scap_policy(config, call):

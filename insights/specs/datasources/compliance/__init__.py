@@ -33,10 +33,11 @@ logger = getLogger(__name__)
 
 
 class ComplianceClient:
-    def __init__(self, os_version=None, ssg_version=None, config=None):
+    def __init__(self, os_version=None, ssg_version=None, config=None, os_id=None):
         self._inventory_id = None
         self.os_major, self.os_minor = os_version if os_version else [None, None]
         self.ssg_version = ssg_version
+        self.os_id = os_id.lower() if os_id else None
         config = copy.deepcopy(config)
         if config.legacy_upload is True:
             # For compliance, use "legacy_upload=False" by force
@@ -134,11 +135,25 @@ class ComplianceClient:
 
         return tailoring_file_path
 
+    def validate_scan_policies(self, policies):
+        if self.os_id != 'fedora':
+            return
+        for policy in policies:
+            if policy.get('os_name') != 'Fedora' or str(policy.get('os_major_version')) != str(self.os_major):
+                logger.error('Cannot scan Fedora with a policy missing matching OS identity')
+                exit(constants.sig_kill_bad)
+
     def profile_files(self):
+        if self.os_id == 'fedora':
+            return glob("{0}*fedora-ds.xml".format(POLICY_FILE_LOCATION))
         return glob("{0}*rhel{1}-ds.xml".format(POLICY_FILE_LOCATION, self.os_major))
 
     def find_scap_policy(self, profile_ref_id):
-        grepcmd = 'grep -H ' + profile_ref_id + ' ' + ' '.join(self.profile_files())
+        profile_files = self.profile_files()
+        if self.os_id == 'fedora' and not profile_files:
+            logger.error('No SCAP datastream found for Fedora %s', self.os_major)
+            exit(constants.sig_kill_bad)
+        grepcmd = 'grep -H ' + profile_ref_id + ' ' + ' '.join(profile_files)
         rc, grep = call(grepcmd, keep_rc=True)
         if rc:
             logger.error(
@@ -164,6 +179,9 @@ class ComplianceClient:
 
     def run_scan(self, profile_ref_id, policy_xml, output_path, tailoring_file_path=None):
         if policy_xml is None:
+            if self.os_id == 'fedora':
+                logger.error('Cannot scan Fedora: no datastream contains profile %s', profile_ref_id)
+                exit(constants.sig_kill_bad)
             return
         logger.info('Running scan for {0}... this may take a while'.format(profile_ref_id))
         env = os.environ.copy()

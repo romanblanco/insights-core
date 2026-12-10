@@ -13,6 +13,7 @@ pre-defined in the :py:mod:`insights.specs.datasources.manifests`
 import logging
 import os
 import pkgutil
+import re
 import sys
 import yaml
 import json
@@ -98,12 +99,26 @@ def compliance_unassign_enabled(broker):
 )
 def os_version(broker):
     os_release = None
+    fedora = False
     if OsRelease in broker:
-        os_release = broker[OsRelease].get("VERSION_ID")
-    if not os_release and RedhatRelease in broker:
+        release_info = broker[OsRelease]
+        fedora = (release_info.get('ID') or '').lower() == 'fedora'
+        os_release = release_info.get("VERSION_ID")
+        if fedora:
+            coreos = (release_info.get('VARIANT_ID') or '').lower() == 'coreos'
+            valid_version = isinstance(os_release, str) and re.fullmatch(
+                r'[0-9]{1,2}(?:\.[0-9]{1,2})?', os_release
+            )
+            if coreos or not valid_version:
+                os_release = None
+    if not os_release and not fedora and RedhatRelease in broker:
         os_release = broker[RedhatRelease].version
     if os_release:
-        return os_release.split('.')
+        version = os_release.split('.')
+        if fedora and len(version) == 1:
+            # Inventory and tailoring APIs require a minor for major-only Fedora releases.
+            version.append('0')
+        return version
     if any(
         com in broker
         for com in [
@@ -150,7 +165,7 @@ def package_check(broker):
     return rpms.newest(SSG_PACKAGE).version
 
 
-@datasource(compliance_enabled, os_version, package_check, HostContext, timeout=0)
+@datasource(compliance_enabled, os_version, package_check, HostContext, optional=[OsRelease], timeout=0)
 def compliance(broker):
     """
     Collect compliance data when '--compliance' is specified.
@@ -159,7 +174,10 @@ def compliance(broker):
         insights_config = broker.get('client_config')
 
         compliance = ComplianceClient(
-            os_version=broker[os_version], ssg_version=broker[package_check], config=insights_config
+            os_version=broker[os_version],
+            ssg_version=broker[package_check],
+            config=insights_config,
+            os_id=broker[OsRelease].get('ID') if OsRelease in broker else None,
         )
 
         # Preparations
@@ -172,6 +190,7 @@ def compliance(broker):
             )
             sys.exit(constants.sig_kill_bad)
 
+        compliance.validate_scan_policies(policies)
         results_need_repair = compliance.results_need_repair()
         compliance_result = list()
         # OSCAP scan
@@ -180,12 +199,16 @@ def compliance(broker):
             file_name = 'oscap_results-{0}'.format(profile_ref_id)
             results_file = NamedTemporaryFile(prefix=file_name, suffix='.xml', delete=True)
             tailoring_file = compliance.download_tailoring_file(policy)
-            compliance.run_scan(
-                profile_ref_id,
-                compliance.find_scap_policy(profile_ref_id),
-                results_file.name,
-                tailoring_file_path=tailoring_file,
-            )
+            try:
+                compliance.run_scan(
+                    profile_ref_id,
+                    compliance.find_scap_policy(profile_ref_id),
+                    results_file.name,
+                    tailoring_file_path=tailoring_file,
+                )
+            finally:
+                if tailoring_file:
+                    os.remove(tailoring_file)
             # TODO: align with core collection
             obfuscation_list = insights_config.obfuscation_list
             if obfuscation_list:
@@ -203,8 +226,6 @@ def compliance(broker):
                     compliance.obfuscate(tree, xpaths['obfuscate_hostname'])
                 # Overwrite the results file with the obfuscations
                 tree.write(results_file.name)
-            if tailoring_file:
-                os.remove(tailoring_file)
             # Store result as DatasourceProvider
             with open(results_file.name, 'r') as f:
                 content = [l.rstrip("\n") for l in f]
